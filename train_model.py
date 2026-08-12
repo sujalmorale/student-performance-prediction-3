@@ -252,17 +252,17 @@ def train_and_save_models(save_dir=None):
         for i in sorted_idx
     ]
 
-    # Save Joblib Model Files
+    # Save Joblib Model Files with Compression
     rf_path = os.path.join(save_dir, 'student_rf_model.joblib')
     gb_path = os.path.join(save_dir, 'student_gb_model.joblib')
     ridge_path = os.path.join(save_dir, 'student_ridge_model.joblib')
     clf_path = os.path.join(save_dir, 'student_classifier.joblib')
 
-    joblib.dump(rf_model, rf_path)
-    joblib.dump(gb_model, gb_path)
-    joblib.dump(ridge_pipeline, ridge_path)
-    joblib.dump(clf_model, clf_path)
-    print(f"[SAVED] Saved Scikit-Learn models to {save_dir}")
+    joblib.dump(rf_model, rf_path, compress=3)
+    joblib.dump(gb_model, gb_path, compress=3)
+    joblib.dump(ridge_pipeline, ridge_path, compress=3)
+    joblib.dump(clf_model, clf_path, compress=3)
+    print(f"[SAVED] Saved compressed Scikit-Learn models to {save_dir}")
 
     # Model comparison table
     model_comparison = [
