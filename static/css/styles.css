@@ -2174,3 +2174,105 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+/* ==========================================================================
+   MACHINE LEARNING ENGINE & MODEL ATTRIBUTION STYLES
+   ========================================================================== */
+.ml-control-card {
+  position: relative;
+  overflow: hidden;
+}
+
+.model-switch-pills {
+  display: flex;
+  background: rgba(15, 23, 42, 0.6);
+  border: 1px solid var(--border-color);
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  gap: 3px;
+}
+
+.btn-model-pill {
+  background: transparent;
+  border: none;
+  color: var(--text-muted);
+  padding: 0.35rem 0.75rem;
+  font-size: 0.78rem;
+  font-weight: 600;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: var(--transition);
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  white-space: nowrap;
+}
+
+.btn-model-pill:hover {
+  color: var(--text-main);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.btn-model-pill.active {
+  background: linear-gradient(135deg, var(--primary), var(--secondary));
+  color: #ffffff;
+  box-shadow: 0 2px 8px rgba(99, 102, 241, 0.4);
+}
+
+.attribution-row {
+  display: grid;
+  grid-template-columns: 140px 1fr 60px;
+  align-items: center;
+  gap: 0.6rem;
+  font-size: 0.78rem;
+  padding: 0.3rem 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+
+.attribution-label {
+  color: var(--text-main);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.attribution-bar-track {
+  height: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 3px;
+  position: relative;
+  overflow: hidden;
+}
+
+.attribution-bar-fill-pos {
+  position: absolute;
+  left: 50%;
+  height: 100%;
+  background: linear-gradient(90deg, #10b981, #34d399);
+  border-radius: 3px;
+  transition: width 0.4s ease;
+}
+
+.attribution-bar-fill-neg {
+  position: absolute;
+  right: 50%;
+  height: 100%;
+  background: linear-gradient(90deg, #f43f5e, #fb7185);
+  border-radius: 3px;
+  transition: width 0.4s ease;
+}
+
+.attribution-val-badge {
+  text-align: right;
+  font-weight: 700;
+  font-family: var(--font-heading);
+}
+
+.attribution-val-badge.positive {
+  color: #34d399;
+}
+
+.attribution-val-badge.negative {
+  color: #f87171;
+}

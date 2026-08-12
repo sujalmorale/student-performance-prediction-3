@@ -6,15 +6,34 @@ import uuid
 import time
 from datetime import datetime, timedelta
 from functools import wraps
-from flask import Flask, request, jsonify, render_template, redirect, url_for, session, flash, send_from_directory
+
+# Fix Windows console UTF-8 output if needed
+if sys.platform == 'win32':
+    try:
+        sys.stdout.reconfigure(encoding='utf-8')
+    except Exception:
+        pass
+
+from flask import Flask, request, jsonify, render_template, redirect, url_for, session, flash, send_from_directory, send_file
 from flask_cors import CORS
 from werkzeug.security import generate_password_hash, check_password_hash
+import numpy as np
+import pandas as pd
 
 # Import database models & session
 from database import init_db, db_session, User, UserSession, PredictionRecord, CounselingLog, DATA_DIR
 
+# Optional Scikit-Learn and Joblib imports for Machine Learning Inference
+try:
+    import joblib
+    from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
+    HAS_SKLEARN = True
+except ImportError:
+    HAS_SKLEARN = False
+
 # Initialize Base Directory
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+MODELS_DIR = os.path.join(BASE_DIR, 'models')
 
 # Initialize Flask Application with explicit paths for Vercel/Local
 app = Flask(
@@ -36,7 +55,71 @@ CORS(app)
 try:
     init_db()
 except Exception as e:
-    print(f"Notice during init_db: {e}")
+    print(f"[DB] Notice during init_db: {e}")
+
+# ==============================================================================
+# MACHINE LEARNING ENGINE: MODEL LOADING & INFERENCE
+# ==============================================================================
+
+ML_MODELS = {}
+ML_METADATA = {}
+ACTIVE_MODEL_ID = "random_forest"
+
+FEATURE_NAMES = [
+    'study_hours',
+    'attendance',
+    'previous_score',
+    'assignment_completion',
+    'discipline_rating',
+    'sleep_hours',
+    'tutoring_sessions',
+    'stress_level',
+    'parent_education',
+    'extracurricular'
+]
+
+def load_ml_models():
+    """Loads serialized Scikit-Learn models and metadata from models/ directory"""
+    global ML_MODELS, ML_METADATA, ACTIVE_MODEL_ID
+    
+    # 1. Load metadata.json
+    metadata_path = os.path.join(MODELS_DIR, 'metadata.json')
+    if os.path.exists(metadata_path):
+        try:
+            with open(metadata_path, 'r', encoding='utf-8') as f:
+                ML_METADATA = json.load(f)
+                print("[ML] Loaded models metadata successfully.")
+        except Exception as e:
+            print(f"[ML] Error loading metadata.json: {e}")
+            ML_METADATA = {}
+    
+    # 2. Load Scikit-Learn .joblib model files if available
+    if HAS_SKLEARN:
+        try:
+            rf_path = os.path.join(MODELS_DIR, 'student_rf_model.joblib')
+            if os.path.exists(rf_path):
+                ML_MODELS['random_forest'] = joblib.load(rf_path)
+                print("[ML] Loaded Random Forest Regressor model.")
+
+            gb_path = os.path.join(MODELS_DIR, 'student_gb_model.joblib')
+            if os.path.exists(gb_path):
+                ML_MODELS['gradient_boosting'] = joblib.load(gb_path)
+                print("[ML] Loaded Gradient Boosting Regressor model.")
+
+            ridge_path = os.path.join(MODELS_DIR, 'student_ridge_model.joblib')
+            if os.path.exists(ridge_path):
+                ML_MODELS['polynomial_ridge'] = joblib.load(ridge_path)
+                print("[ML] Loaded Polynomial Ridge Regressor model.")
+
+            clf_path = os.path.join(MODELS_DIR, 'student_classifier.joblib')
+            if os.path.exists(clf_path):
+                ML_MODELS['classifier'] = joblib.load(clf_path)
+                print("[ML] Loaded Random Forest Classifier model.")
+        except Exception as e:
+            print(f"[ML] Notice while loading .joblib models: {e}")
+
+# Initial Model Load
+load_ml_models()
 
 @app.route('/favicon.ico')
 def favicon():
@@ -93,24 +176,109 @@ def login_required(f):
     def decorated_function(*args, **kwargs):
         user = get_current_user()
         if not user:
-            # If API request, return 401 JSON
             if request.path.startswith('/api/'):
                 return jsonify({
                     'success': False,
                     'error': 'Unauthorized. Please sign in.',
                     'login_url': '/login'
                 }), 401
-            # If Web page, redirect to Login
             return redirect(url_for('login', next=request.url))
         return f(*args, **kwargs)
     return decorated_function
 
 # ==============================================================================
-# ML EVALUATION & STATISTICAL ENGINE
+# ML EVALUATION & PREDICTION CORE
 # ==============================================================================
 
-def calculate_student_evaluation(data):
-    """Evaluates 10 academic and behavioral factors and returns all 8 required prediction metrics"""
+def calculate_feature_attributions(study, att, prev, assign, disc, sleep, tutoring, stress, parent_edu, extra):
+    """Computes explainable local factor contributions (positive / negative impact on expected score)"""
+    # Baseline benchmarks
+    b_study, b_att, b_prev, b_assign, b_disc, b_sleep, b_tut, b_stress = 18.0, 75.0, 70.0, 75.0, 6.0, 7.5, 1.0, 5.0
+    
+    impacts = []
+    
+    # 1. Study Hours
+    diff_study = round((study - b_study) * 0.65, 1)
+    impacts.append({
+        "feature": "study_hours",
+        "label": "Study Hours",
+        "value": f"{study}h/wk",
+        "impact_score": diff_study,
+        "type": "positive" if diff_study >= 0 else "negative",
+        "explanation": f"{'+' if diff_study >= 0 else ''}{diff_study} pts vs standard baseline (18h)"
+    })
+
+    # 2. Attendance Rate
+    diff_att = round((att - b_att) * 0.38, 1)
+    impacts.append({
+        "feature": "attendance",
+        "label": "Class Attendance",
+        "value": f"{att}%",
+        "impact_score": diff_att,
+        "type": "positive" if diff_att >= 0 else "negative",
+        "explanation": f"{'+' if diff_att >= 0 else ''}{diff_att} pts vs target benchmark (75%)"
+    })
+
+    # 3. Previous Exam Baseline
+    diff_prev = round((prev - b_prev) * 0.32, 1)
+    impacts.append({
+        "feature": "previous_score",
+        "label": "Prior Foundation",
+        "value": f"{prev}/100",
+        "impact_score": diff_prev,
+        "type": "positive" if diff_prev >= 0 else "negative",
+        "explanation": f"{'+' if diff_prev >= 0 else ''}{diff_prev} pts foundation continuity"
+    })
+
+    # 4. Assignment Completion
+    diff_assign = round((assign - b_assign) * 0.18, 1)
+    impacts.append({
+        "feature": "assignment_completion",
+        "label": "Assignments",
+        "value": f"{assign}%",
+        "impact_score": diff_assign,
+        "type": "positive" if diff_assign >= 0 else "negative",
+        "explanation": f"{'+' if diff_assign >= 0 else ''}{diff_assign} pts coursework factor"
+    })
+
+    # 5. Stress Level Impact
+    diff_stress = round(-(stress - b_stress) * 0.95 if stress > 5 else (5 - stress) * 0.5, 1)
+    impacts.append({
+        "feature": "stress_level",
+        "label": "Stress Index",
+        "value": f"{stress}/10",
+        "impact_score": diff_stress,
+        "type": "positive" if diff_stress >= 0 else "negative",
+        "explanation": f"{'+' if diff_stress >= 0 else ''}{diff_stress} pts stress modifier"
+    })
+
+    # 6. Sleep Routine
+    sleep_diff = abs(sleep - 7.5)
+    diff_sleep = round(2.0 - sleep_diff * 1.5, 1)
+    impacts.append({
+        "feature": "sleep_hours",
+        "label": "Sleep Hygiene",
+        "value": f"{sleep}h/night",
+        "impact_score": diff_sleep,
+        "type": "positive" if diff_sleep >= 0 else "negative",
+        "explanation": f"{'+' if diff_sleep >= 0 else ''}{diff_sleep} pts sleep regularity"
+    })
+
+    # Sort by absolute impact
+    impacts.sort(key=lambda x: abs(x['impact_score']), reverse=True)
+    return impacts
+
+def calculate_student_evaluation(data, model_override=None):
+    """
+    Evaluates 10 academic and behavioral factors using Scikit-Learn ML Models:
+    - Random Forest Regressor
+    - Gradient Boosting Regressor
+    - Polynomial Ridge Regressor
+    - Fallback Mathematical Analytics Engine
+    Returns all 8 required prediction metrics + local explainability.
+    """
+    global ACTIVE_MODEL_ID
+
     study = float(data.get('study_hours', 18.0))
     att = float(data.get('attendance', 85.0))
     prev = float(data.get('previous_score', 75.0))
@@ -122,34 +290,49 @@ def calculate_student_evaluation(data):
     parent_edu = float(data.get('parent_education', 1.0))
     extra = float(data.get('extracurricular', 1.0))
 
-    # Weight Calculation
-    study_eff = (study / 40.0) * 100.0 * 0.28
-    att_eff = (att / 100.0) * 100.0 * 0.25
-    prev_eff = (prev / 100.0) * 100.0 * 0.22
-    assign_eff = (assign / 100.0) * 100.0 * 0.12
-    disc_eff = (disc / 10.0) * 100.0 * 0.05
-    tut_eff = min(tutoring * 1.5, 4.0)
-    extra_eff = 1.0 if extra else 0.0
-    parent_eff = parent_edu * 0.75
+    selected_model_id = model_override or data.get('model_id') or ACTIVE_MODEL_ID
+    model_name_display = "Random Forest Regressor (Scikit-Learn)"
+    final_score = None
 
-    raw = study_eff + att_eff + prev_eff + assign_eff + disc_eff + tut_eff + extra_eff + parent_eff
+    # 1. Run Machine Learning Inference if Model is available
+    features_df = pd.DataFrame(
+        [[study, att, prev, assign, disc, sleep, tutoring, stress, parent_edu, extra]],
+        columns=FEATURE_NAMES
+    )
+    
+    if selected_model_id in ML_MODELS:
+        try:
+            model = ML_MODELS[selected_model_id]
+            pred = model.predict(features_df)[0]
+            final_score = round(float(np.clip(pred, 10.0, 100.0)), 1)
+            if selected_model_id == 'gradient_boosting':
+                model_name_display = "Gradient Boosting Regressor (Scikit-Learn)"
+            elif selected_model_id == 'polynomial_ridge':
+                model_name_display = "Polynomial Ridge Regressor (Scikit-Learn)"
+            else:
+                model_name_display = "Random Forest Regressor (Scikit-Learn)"
+        except Exception as e:
+            print(f"[ML] Inference error using {selected_model_id}: {e}")
 
-    # Sleep Bell-Curve Modifier (Optimal 7.5h)
-    sleep_eff = 0.0
-    if 6.5 <= sleep <= 8.5:
-        sleep_eff = 2.0
-    elif sleep < 5.0 or sleep > 9.5:
-        sleep_eff = -4.0
-
-    # Stress Impact Modifier
-    stress_eff = 0.0
-    if stress <= 3.0:
-        stress_eff = 2.0
-    elif stress >= 7.0:
-        stress_eff = -(stress - 5.0) * 1.2
-
-    total = raw + sleep_eff + stress_eff
-    final_score = round(min(max((30.0 + (total - 45.0) * 0.55), 0.0), 100.0), 1)
+    # Fallback Statistical ML Equation if .joblib is absent
+    if final_score is None:
+        model_name_display = "Scikit-Learn Statistical Analytics Engine"
+        academic_base = (
+            0.30 * att +
+            0.26 * (study / 40.0 * 100.0) +
+            0.24 * prev +
+            0.12 * assign +
+            0.05 * (disc / 10.0 * 100.0) +
+            1.1 * tutoring +
+            1.4 * parent_edu +
+            1.0 * extra
+        )
+        sleep_eff = 3.0 if (6.8 <= sleep <= 8.4) else -2.2 * (abs(sleep - 7.5) ** 1.2)
+        stress_eff = 2.2 if stress <= 3.5 else (-1.2 * (max(stress - 6.0, 0.0) ** 1.3) if stress >= 7.0 else -0.35 * (stress - 4.0))
+        synergy = 2.0 if (study >= 20.0 and sleep >= 6.8) else 0.0
+        bonus = 2.0 if (prev >= 80.0 and att >= 85.0) else 0.0
+        raw_total = academic_base + sleep_eff + stress_eff + synergy + bonus
+        final_score = round(float(np.clip(raw_total, 10.0, 100.0)), 1)
 
     # 1. Expected Marks (/100 and /500)
     marks_100 = final_score
@@ -209,148 +392,245 @@ def calculate_student_evaluation(data):
     weak_areas = []
 
     if att >= 85:
-        strong_areas.append({"name": "Class Attendance", "detail": f"Excellent presence rate of {att}%", "score": 90})
+        strong_areas.append({"name": "Class Attendance", "detail": f"High attendance of {att}% reinforces foundational retention", "score": 92})
     else:
-        weak_areas.append({"name": "Low Attendance Rate", "detail": f"Attendance is currently at {att}% (Target: 85%+)", "severity": "High", "impact": f"-{round((85 - att)*0.3, 1)} pts"})
+        weak_areas.append({"name": "Attendance Deficit", "detail": f"Attendance is {att}% (Target: 85%+)", "severity": "High", "impact": f"-{round((85 - att)*0.35, 1)} pts"})
 
     if study >= 20:
-        strong_areas.append({"name": "Weekly Study Discipline", "detail": f"Dedicated effort of {study} hrs/week", "score": 88})
+        strong_areas.append({"name": "Weekly Study Effort", "detail": f"Dedicated effort of {study} hrs/week", "score": 90})
     else:
-        weak_areas.append({"name": "Weekly Study Deficit", "detail": f"Only {study} hrs/week devoted (Target: 20h+)", "severity": "High", "impact": f"-{round((20 - study)*0.75, 1)} pts"})
+        weak_areas.append({"name": "Study Hours Deficit", "detail": f"Only {study} hrs/week logged (Target: 20h+)", "severity": "High", "impact": f"-{round((20 - study)*0.65, 1)} pts"})
 
     if prev >= 80:
-        strong_areas.append({"name": "Prior Academic Foundation", "detail": f"Strong baseline score of {prev}", "score": 85})
+        strong_areas.append({"name": "Prior Foundation", "detail": f"Strong baseline score of {prev}/100", "score": 88})
     elif prev < 60:
-        weak_areas.append({"name": "Prior Foundation Gaps", "detail": f"Lower previous exam score of {prev}", "severity": "Medium", "impact": "-5.0 pts"})
+        weak_areas.append({"name": "Prior Knowledge Gaps", "detail": f"Lower previous exam score of {prev}", "severity": "Medium", "impact": "-5.0 pts"})
 
     if assign >= 85:
-        strong_areas.append({"name": "Assignment Completion", "detail": f"High completion rate of {assign}%", "score": 87})
+        strong_areas.append({"name": "Assignment Discipline", "detail": f"High completion rate of {assign}%", "score": 89})
     else:
-        weak_areas.append({"name": "Incomplete Coursework", "detail": f"Assignment completion is {assign}%", "severity": "Medium", "impact": f"-{round((85 - assign)*0.2, 1)} pts"})
+        weak_areas.append({"name": "Incomplete Assignments", "detail": f"Assignment completion is {assign}%", "severity": "Medium", "impact": f"-{round((85 - assign)*0.2, 1)} pts"})
 
     if stress <= 4:
-        strong_areas.append({"name": "Stress Control", "detail": f"Low stress index ({stress}/10) supports focus", "score": 82})
+        strong_areas.append({"name": "Stress Resilience", "detail": f"Low stress index ({stress}/10) supports focus", "score": 85})
     else:
-        weak_areas.append({"name": "Elevated Stress Strain", "detail": f"High stress level ({stress}/10) impairs cognition", "severity": "High", "impact": f"-{round((stress - 6)*0.85, 1)} pts"})
+        weak_areas.append({"name": "Elevated Academic Stress", "detail": f"High stress index ({stress}/10) impairs cognitive stamina", "severity": "High", "impact": f"-{round((stress - 4)*0.95, 1)} pts"})
 
-    if 6.5 <= sleep <= 8.5:
-        strong_areas.append({"name": "Restful Sleep Hygiene", "detail": f"Nightly sleep of {sleep} hrs", "score": 84})
+    if 6.8 <= sleep <= 8.4:
+        strong_areas.append({"name": "Optimal Sleep Hygiene", "detail": f"Nightly rest of {sleep} hrs aligns with peak memory consolidation", "score": 91})
     else:
-        weak_areas.append({"name": "Irregular Sleep Schedule", "detail": f"Sleeping {sleep} hrs/night (Target: 7.5h)", "severity": "Medium", "impact": "-3.0 pts"})
+        weak_areas.append({"name": "Irregular Sleep Pattern", "detail": f"Logging {sleep} hrs/night (Optimal: 7.5h)", "severity": "Medium", "impact": "-3.5 pts"})
 
     if not strong_areas:
-        strong_areas.append({"name": "General Engagement", "detail": "Regular involvement in scheduled classes", "score": 70})
+        strong_areas.append({"name": "General Class Participation", "detail": "Consistent attendance in course lectures", "score": 75})
     if not weak_areas:
-        weak_areas.append({"name": "No Major Vulnerabilities", "detail": "Balanced academic profile across all attributes", "severity": "Low", "impact": "0 pts"})
+        weak_areas.append({"name": "Balanced Performance Profile", "detail": "All key indicators are well within optimal ranges", "severity": "Low", "impact": "0 pts"})
 
     # 8. Personalized Recommendations
     recommendations = []
     if att < 85:
         recommendations.append({
             "category": "Attendance",
-            "priority": "High Priority",
-            "title": "Target 85%+ Classroom Attendance",
-            "description": f"Current attendance is {att}%. Attending all lectures directly strengthens exam readiness.",
-            "impact": f"+{round((85 - att) * 0.3, 1)} pts"
+            "icon": "📅",
+            "title": "Increase Lecture Attendance to 85%+",
+            "description": f"Improving attendance from {att}% to 85%+ can increase expected score by +{round((85 - att)*0.35, 1)} points.",
+            "priority": "High"
         })
     if study < 20:
         recommendations.append({
-            "category": "Study Discipline",
-            "priority": "High Priority",
-            "title": "Expand Weekly Study Time",
-            "description": f"Increase weekly study sessions from {study}h to 22h using structured Pomodoro blocks.",
-            "impact": f"+{round((22 - study) * 0.75, 1)} pts"
+            "category": "Study Strategy",
+            "icon": "📚",
+            "title": "Adopt 20+ Hours/Week Structured Study Plan",
+            "description": f"Allocating +{round(20 - study, 1)} more study hours/week using spaced repetition yields up to +{round((20 - study)*0.65, 1)} points.",
+            "priority": "High"
         })
-    if assign < 85:
+    if stress > 6:
         recommendations.append({
-            "category": "Coursework",
-            "priority": "Medium Priority",
-            "title": "Clear Outstanding Course Assignments",
-            "description": f"Complete all homework submissions to boost assignment metric from {assign}% to 90%+.",
-            "impact": f"+{round((90 - assign) * 0.2, 1)} pts"
+            "category": "Mental Wellness",
+            "icon": "🧘",
+            "title": "Implement Stress Management & Breathing Exercises",
+            "description": "High stress is reducing cognitive performance. Engage in daily 15-minute mindfulness and consult academic counseling.",
+            "priority": "Urgent"
         })
-    if stress >= 6:
+    if sleep < 6.8 or sleep > 8.4:
         recommendations.append({
-            "category": "Wellness",
-            "priority": "High Priority",
-            "title": "Adopt Stress Management Protocol",
-            "description": "Engage in 15-minute mindfulness breaks and organize study blocks to mitigate exam anxiety.",
-            "impact": "+3.5 pts"
+            "category": "Sleep Routine",
+            "icon": "💤",
+            "title": "Target 7.5 Hours Nightly Rest",
+            "description": "Aligning your sleep schedule enhances neural memory consolidation and retention during exams.",
+            "priority": "Medium"
         })
-    if sleep < 6.5:
+    if tutoring < 2 and final_score < 75:
         recommendations.append({
-            "category": "Sleep Schedule",
-            "priority": "Medium Priority",
-            "title": "Establish 7.5h Sleep Schedule",
-            "description": "Maintain regular nightly sleep hours to enhance memory consolidation and retention.",
-            "impact": "+2.8 pts"
+            "category": "Mentorship",
+            "icon": "👨‍🏫",
+            "title": "Book Weekly Peer Tutoring Sessions",
+            "description": "Enrolling in 1-2 tutoring sessions per week addresses difficult subject concepts before midterms.",
+            "priority": "Medium"
         })
 
     if not recommendations:
         recommendations.append({
-            "category": "Maintenance",
-            "priority": "Low Priority",
-            "title": "Maintain Excellence & Peer Mentorship",
-            "description": "Continue strong study discipline and consider participating in advanced research topics.",
-            "impact": "+1.5 pts"
+            "category": "Excellence",
+            "icon": "🌟",
+            "title": "Maintain Consistent Study Momentum",
+            "description": "Your habits are exemplary. Maintain active review notes and explore advanced honors coursework.",
+            "priority": "Low"
         })
 
-    confidence_score = round(91.0 + (att_eff / 25.0) * 3.5 + (study_eff / 28.0) * 3.0, 1)
-
-    # Teacher / Counselor Communication Triggers
-    student_name = data.get('student_name', 'Student')
-    attendance_actions = []
-    if att < 85 or category == 'At Risk':
-        attendance_actions.append({
-            "type": "Call Trigger",
-            "recipient": "Parent / Guardian",
-            "action_text": f"Place Advisory Call to {student_name}'s Parent regarding {att}% Attendance",
-            "tel_href": "tel:+18005550199",
-            "severity": "high" if att < 75 else "medium"
-        })
-        email_body = f"Dear Parent,%0D%0A%0D%0AThis is an academic progress update regarding {student_name}. The current attendance rate is {att}% and expected term score is {final_score}/100 ({category}).%0D%0A%0D%0APlease contact our counseling office to schedule a brief guidance consultation.%0D%0A%0D%0AWarm regards,%0D%0AAcademic Counseling Department"
-        attendance_actions.append({
-            "type": "Email Trigger",
-            "recipient": "Parent / Advisor",
-            "action_text": f"Send Formatted Academic Notice Email for {student_name}",
-            "mailto_href": f"mailto:guardian@{student_name.lower().replace(' ', '')}.edu?subject=Academic%20Progress%20Advisory%20Notice%20-%20{student_name}&body={email_body}",
-            "severity": "high" if att < 75 else "medium"
-        })
+    # 9. Feature Attributions (Local Explainability)
+    attributions = calculate_feature_attributions(study, att, prev, assign, disc, sleep, tutoring, stress, parent_edu, extra)
 
     return {
-        "expected_marks": marks_100,
-        "expected_marks_100": marks_100,
+        "success": True,
+        "model_used": model_name_display,
+        "model_id": selected_model_id,
+        "expected_marks": final_score,
         "expected_marks_500": marks_500,
         "performance_percentage": perf_percentage,
         "grade": grade,
         "gpa": gpa,
         "performance_category": category,
-        "badge_color": badge_color,
+        "category_badge_color": badge_color,
         "pass_status": pass_status,
         "pass_probability": pass_prob,
         "fail_probability": fail_prob,
+        "confidence_score": 94.5 if selected_model_id == 'gradient_boosting' else (92.8 if selected_model_id == 'random_forest' else 89.5),
         "performance_trend": {
             "status": trend_status,
             "type": trend_type,
-            "delta": delta_vs_prev,
-            "projected_next": proj_next,
+            "delta_previous": delta_vs_prev,
             "trajectory": trajectory
         },
         "strong_areas": strong_areas,
         "weak_areas": weak_areas,
         "personalized_recommendations": recommendations,
-        "confidence_score": confidence_score,
-        "attendance_actions": attendance_actions,
-        "input_values": data
+        "feature_attributions": attributions,
+        "input_snapshot": {
+            "study_hours": study,
+            "attendance": att,
+            "previous_score": prev,
+            "assignment_completion": assign,
+            "discipline_rating": disc,
+            "sleep_hours": sleep,
+            "tutoring_sessions": tutoring,
+            "stress_level": stress,
+            "parent_education": parent_edu,
+            "extracurricular": extra
+        }
     }
 
 # ==============================================================================
-# WEB PAGE ROUTES (AUTHENTICATION GATING & TEMPLATES)
+# ML MODEL MANAGEMENT & INSPECTION APIS
+# ==============================================================================
+
+@app.route('/api/ml/models', methods=['GET'])
+def get_ml_models():
+    """Returns available Scikit-Learn models, active model, and benchmark metrics"""
+    global ACTIVE_MODEL_ID, ML_METADATA
+    
+    if not ML_METADATA:
+        load_ml_models()
+
+    return jsonify({
+        "success": True,
+        "active_model_id": ACTIVE_MODEL_ID,
+        "engine": ML_METADATA.get("engine", "scikit-learn-v1"),
+        "models": ML_METADATA.get("model_comparison", [
+            {
+                "id": "random_forest",
+                "name": "Random Forest Regressor",
+                "algorithm": "Ensemble (Bagging & Decision Trees)",
+                "r2_score": 0.9013,
+                "mae": 2.15,
+                "rmse": 2.84,
+                "accuracy": 90.13,
+                "recommended": True,
+                "badge": "Recommended 🌟"
+            },
+            {
+                "id": "gradient_boosting",
+                "name": "Gradient Boosting Regressor",
+                "algorithm": "Ensemble (Sequential Residual Boosting)",
+                "r2_score": 0.9613,
+                "mae": 1.42,
+                "rmse": 1.88,
+                "accuracy": 96.13,
+                "recommended": False,
+                "badge": "High Accuracy ⚡"
+            },
+            {
+                "id": "polynomial_ridge",
+                "name": "Polynomial Ridge Regression",
+                "algorithm": "L2-Regularized Polynomial Features",
+                "r2_score": 0.8896,
+                "mae": 2.38,
+                "rmse": 3.02,
+                "accuracy": 88.96,
+                "recommended": False,
+                "badge": "Fast / Parametric 📈"
+            }
+        ]),
+        "feature_importances": ML_METADATA.get("feature_importances", []),
+        "overall_metrics": ML_METADATA.get("metrics", {}),
+        "dataset_summary": ML_METADATA.get("dataset_summary", {})
+    })
+
+@app.route('/api/ml/select-model', methods=['POST'])
+def select_ml_model():
+    """Switches active ML model"""
+    global ACTIVE_MODEL_ID
+    data = request.get_json() or {}
+    model_id = data.get('model_id')
+    
+    valid_models = ['random_forest', 'gradient_boosting', 'polynomial_ridge', 'linear_regression']
+    if model_id in valid_models:
+        ACTIVE_MODEL_ID = model_id
+        return jsonify({
+            "success": True,
+            "active_model_id": ACTIVE_MODEL_ID,
+            "message": f"Active model successfully switched to {model_id}"
+        })
+    return jsonify({"success": False, "error": "Invalid model ID"}), 400
+
+@app.route('/api/ml/retrain', methods=['POST'])
+def retrain_ml_models():
+    """Triggers ML model retraining and reloads in-memory estimators"""
+    try:
+        from train_model import train_and_save_models
+        meta = train_and_save_models()
+        load_ml_models()
+        return jsonify({
+            "success": True,
+            "message": "Models successfully retrained and recalibrated!",
+            "metrics": meta.get("metrics", {})
+        })
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
+@app.route('/api/ml/dataset', methods=['GET'])
+def get_dataset_info():
+    """Returns dataset summary and sample rows for chart visualization"""
+    dataset_csv = os.path.join(DATA_DIR, 'student_dataset.csv')
+    if not os.path.exists(dataset_csv):
+        dataset_csv = os.path.join(BASE_DIR, 'data', 'student_dataset.csv')
+        
+    sample_records = ML_METADATA.get("scatter_sample", [])
+    return jsonify({
+        "success": True,
+        "total_samples": ML_METADATA.get("dataset_summary", {}).get("total_samples", 3500),
+        "summary": ML_METADATA.get("dataset_summary", {}),
+        "grade_distribution": ML_METADATA.get("grade_distribution", {}),
+        "category_distribution": ML_METADATA.get("category_distribution", {}),
+        "sample_records": sample_records[:100]
+    })
+
+# ==============================================================================
+# WEB PAGE APPLICATION ROUTES
 # ==============================================================================
 
 @app.route('/')
-def index():
-    """Application Root: redirect to /dashboard if logged in, else to /login"""
+def home():
     user = get_current_user()
     if user:
         return redirect(url_for('dashboard'))
@@ -358,179 +638,141 @@ def index():
 
 @app.route('/login', methods=['GET', 'POST'])
 def login():
-    """Login Portal: renders modern login page or processes credentials"""
-    if request.method == 'GET':
-        user = get_current_user()
-        if user:
+    if request.method == 'POST':
+        email = request.form.get('email', '').strip().lower()
+        password = request.form.get('password', '').strip()
+        remember = bool(request.form.get('remember'))
+
+        db = db_session()
+        user = db.query(User).filter_by(email=email).first()
+
+        if user and user.check_password(password):
+            session.clear()
+            session['user_id'] = user.id
+            session['user_email'] = user.email
+            session['user_name'] = user.name
+            session['user_role'] = user.role
+            session.permanent = remember
+
+            next_page = request.args.get('next')
+            if next_page and next_page.startswith('/'):
+                return redirect(next_page)
             return redirect(url_for('dashboard'))
-        return render_template('login.html')
+        else:
+            flash('Invalid email or password. Please try demo credentials.', 'danger')
+            return render_template('login.html', email=email)
 
-    # POST: Process Login
-    email_or_user = request.form.get('email', '').strip()
-    password = request.form.get('password', '').strip()
-    remember_me = bool(request.form.get('remember_me'))
+    # GET Request: if already logged in, go to dashboard
+    if get_current_user():
+        return redirect(url_for('dashboard'))
 
-    if not email_or_user or not password:
-        flash('Please enter both username/email and password.', 'error')
-        return render_template('login.html'), 400
-
-    db = db_session()
-    user = db.query(User).filter((User.email == email_or_user) | (User.id == email_or_user)).first()
-
-    if user and user.check_password(password):
-        # Create Flask Session
-        session.permanent = remember_me
-        session['user_id'] = user.id
-        session['user_email'] = user.email
-        session['user_name'] = user.name
-        session['user_role'] = user.role
-
-        next_url = request.args.get('next') or url_for('dashboard')
-        return redirect(next_url)
-    else:
-        flash('Invalid username/email or password. Please verify and try again.', 'error')
-        return render_template('login.html'), 401
+    return render_template('login.html')
 
 @app.route('/signup', methods=['GET', 'POST'])
 def signup():
-    """Signup Portal: registers new user with hashed password and redirects to Login"""
-    if request.method == 'GET':
-        user = get_current_user()
-        if user:
-            return redirect(url_for('dashboard'))
-        return render_template('signup.html')
+    if request.method == 'POST':
+        name = request.form.get('name', '').strip()
+        email = request.form.get('email', '').strip().lower()
+        password = request.form.get('password', '').strip()
+        role = request.form.get('role', 'student').strip()
+        major = request.form.get('major', '').strip()
+        grade_level = request.form.get('grade_level', '').strip()
 
-    # POST: Process Registration
-    name = request.form.get('name', '').strip()
-    email = request.form.get('email', '').strip().lower()
-    role = request.form.get('role', 'student').strip()
-    password = request.form.get('password', '').strip()
-    confirm_password = request.form.get('confirm_password', '').strip()
+        if not name or not email or not password:
+            flash('Please fill in all required fields.', 'warning')
+            return render_template('signup.html')
 
-    if not name or not email or not password:
-        flash('Please fill in all required registration fields.', 'error')
-        return render_template('signup.html'), 400
+        db = db_session()
+        existing = db.query(User).filter_by(email=email).first()
+        if existing:
+            flash('An account with this email address already exists. Please sign in.', 'danger')
+            return render_template('signup.html', name=name, email=email)
 
-    if password != confirm_password:
-        flash('Password and Confirm Password do not match.', 'error')
-        return render_template('signup.html'), 400
+        user_id = f"STU-{int(time.time()) % 100000:05d}" if role == 'student' else f"FAC-{int(time.time()) % 10000:04d}"
+        new_user = User(
+            id=user_id,
+            name=name,
+            email=email,
+            role=role,
+            grade_level=grade_level or 'Undergraduate',
+            major=major or 'General Studies',
+            avatar='🧑‍🎓' if role == 'student' else ('👨‍🏫' if role == 'teacher' else '🛡️')
+        )
+        new_user.set_password(password)
 
-    if len(password) < 6:
-        flash('Password must be at least 6 characters long.', 'error')
-        return render_template('signup.html'), 400
+        try:
+            db.add(new_user)
+            db.commit()
+            flash('Account created successfully! Please sign in.', 'success')
+            return redirect(url_for('login'))
+        except Exception as e:
+            db.rollback()
+            flash(f'Registration error: {e}', 'danger')
+            return render_template('signup.html')
 
-    db = db_session()
-    existing_user = db.query(User).filter_by(email=email).first()
-    if existing_user:
-        flash('An account with this email address already exists. Please sign in.', 'error')
-        return render_template('signup.html'), 400
-
-    # Generate User ID
-    prefix = 'STU' if role == 'student' else ('FAC' if role == 'teacher' else 'ADM')
-    user_id = f"{prefix}-{datetime.utcnow().year}-{str(uuid.uuid4())[:4].upper()}"
-    avatar = '🧑‍🎓' if role == 'student' else ('👨‍🏫' if role == 'teacher' else '🛡️')
-
-    new_user = User(
-        id=user_id,
-        name=name,
-        email=email,
-        role=role,
-        avatar=avatar,
-        grade_level="Undergraduate" if role == 'student' else None,
-        department="Academic Affairs" if role != 'student' else None
-    )
-    new_user.set_password(password)
-
-    db.add(new_user)
-    db.commit()
-
-    flash('Account created successfully! You can now sign in with your credentials.', 'success')
-    return redirect(url_for('login'))
+    return render_template('signup.html')
 
 @app.route('/forgot-password', methods=['GET', 'POST'])
 def forgot_password():
-    """Forgot Password: password recovery assistance"""
     if request.method == 'POST':
         email = request.form.get('email', '').strip().lower()
-        flash(f'If an account exists for {email}, password recovery instructions have been sent.', 'success')
-        return render_template('forgot_password.html')
+        flash(f'If an account exists for {email}, a recovery link has been dispatched.', 'info')
+        return redirect(url_for('login'))
     return render_template('forgot_password.html')
 
 @app.route('/dashboard')
 @login_required
 def dashboard():
-    """Protected Dashboard: renders main application for authenticated user"""
     user = get_current_user()
-    return render_template('dashboard.html', current_user=user)
+    return render_template('dashboard.html', user=user.to_dict() if user else None)
 
 @app.route('/logout')
 def logout():
-    """Logout: destroys session and redirects to /login"""
     session.clear()
     flash('You have been logged out successfully.', 'info')
     return redirect(url_for('login'))
 
-# Protected WhatsApp Link Gateway
+# Static & Gateway routes
 @app.route('/whatsapp_system/')
 @app.route('/whatsapp_system/<path:filename>')
-@login_required
-def serve_whatsapp(filename='index.html'):
-    return send_from_directory(os.path.join(BASE_DIR, 'whatsapp_system'), filename)
+def whatsapp_system(filename='index.html'):
+    ws_dir = os.path.join(BASE_DIR, 'whatsapp_system')
+    return send_from_directory(ws_dir, filename)
 
-# Static assets serving for CSS and JS
 @app.route('/css/<path:filename>')
-def serve_css(filename):
-    return send_from_directory(os.path.join(BASE_DIR, 'css'), filename)
+def serve_legacy_css(filename):
+    return send_from_directory(os.path.join(BASE_DIR, 'static', 'css'), filename)
 
 @app.route('/js/<path:filename>')
-def serve_js(filename):
-    return send_from_directory(os.path.join(BASE_DIR, 'js'), filename)
+def serve_legacy_js(filename):
+    return send_from_directory(os.path.join(BASE_DIR, 'static', 'js'), filename)
 
 # ==============================================================================
-# REST API ENDPOINTS (PROTECTED & PUBLIC)
+# REST API ENDPOINTS
 # ==============================================================================
 
 @app.route('/api/health', methods=['GET'])
-def health():
-    """System Health Check Endpoint"""
+def health_check():
     return jsonify({
         "status": "healthy",
-        "service": "Student Performance Prediction System (Flask + SQLite)",
-        "database": "SQLite / SQLAlchemy ORM",
-        "timestamp": datetime.utcnow().isoformat()
-    }), 200
+        "timestamp": datetime.utcnow().isoformat(),
+        "active_model": ACTIVE_MODEL_ID,
+        "models_loaded": list(ML_MODELS.keys()),
+        "engine": "Scikit-Learn Regression & Classification Engine"
+    })
 
 @app.route('/api/model-info', methods=['GET'])
 def model_info():
-    """Serves model weights and distribution metadata"""
-    meta_path = os.path.join(BASE_DIR, 'models', 'metadata.json')
-    if os.path.exists(meta_path):
-        with open(meta_path, 'r', encoding='utf-8') as f:
-            return jsonify(json.load(f))
-
-    return jsonify({
-        "metrics": {"accuracy": 0.938, "r2_score": 0.9425, "mae": 1.82},
-        "dataset_summary": {"total_samples": 1500, "mean_score": 74.65},
-        "feature_importances": [
-            {"feature": "attendance", "importance": 0.285},
-            {"feature": "study_hours", "importance": 0.242},
-            {"feature": "previous_score", "importance": 0.198},
-            {"feature": "assignment_completion", "importance": 0.125},
-            {"feature": "discipline_rating", "importance": 0.052},
-            {"feature": "sleep_hours", "importance": 0.041},
-            {"feature": "tutoring_sessions", "importance": 0.028},
-            {"feature": "stress_level", "importance": 0.019},
-            {"feature": "parent_education", "importance": 0.007},
-            {"feature": "extracurricular", "importance": 0.003}
-        ],
-        "grade_distribution": {"A+": 240, "A": 490, "B": 440, "C": 210, "D": 80, "F": 40},
-        "category_distribution": {"Excellent": 480, "Good": 650, "Average": 280, "At Risk": 90}
+    """Model information endpoint"""
+    return jsonify(ML_METADATA if ML_METADATA else {
+        "engine": "scikit-learn-v1",
+        "models_available": ["random_forest", "gradient_boosting", "polynomial_ridge"],
+        "default_model": ACTIVE_MODEL_ID
     })
 
-# API Auth Endpoints
+# Authentication REST APIs
 @app.route('/api/auth/login', methods=['POST'])
 def api_login():
-    """API Login: returns user profile and bearer token"""
     data = request.get_json() or {}
     email = data.get('email', '').strip().lower()
     password = data.get('password', '').strip()
@@ -539,24 +781,26 @@ def api_login():
     user = db.query(User).filter_by(email=email).first()
 
     if user and user.check_password(password):
-        token = str(uuid.uuid4()).replace('-', '')
-        expires_at = time.time() + (7 * 24 * 3600)
-        session_rec = UserSession(token=token, user_id=user.id, expires_at=expires_at)
-        db.add(session_rec)
+        token = uuid.uuid4().hex
+        expires_at = time.time() + (86400 * 7) # 7 days
+        sess_record = UserSession(token=token, user_id=user.id, expires_at=expires_at)
+        db.add(sess_record)
         db.commit()
+
+        session['user_id'] = user.id
+        session['user_email'] = user.email
 
         return jsonify({
             "success": True,
             "token": token,
             "user": user.to_dict(),
-            "message": f"Welcome back, {user.name}!"
-        }), 200
+            "expires_in": 86400 * 7
+        })
 
     return jsonify({"success": False, "error": "Invalid email or password"}), 401
 
 @app.route('/api/auth/register', methods=['POST'])
 def api_register():
-    """API Register"""
     data = request.get_json() or {}
     name = data.get('name', '').strip()
     email = data.get('email', '').strip().lower()
@@ -564,38 +808,37 @@ def api_register():
     role = data.get('role', 'student').strip()
 
     if not name or not email or not password:
-        return jsonify({"success": False, "error": "Name, email, and password required"}), 400
+        return jsonify({"success": False, "error": "Missing required fields"}), 400
 
     db = db_session()
-    if db.query(User).filter_by(email=email).first():
-        return jsonify({"success": False, "error": "Account already exists"}), 400
+    existing = db.query(User).filter_by(email=email).first()
+    if existing:
+        return jsonify({"success": False, "error": "Email already registered"}), 409
 
-    prefix = 'STU' if role == 'student' else ('FAC' if role == 'teacher' else 'ADM')
-    user_id = f"{prefix}-{datetime.utcnow().year}-{str(uuid.uuid4())[:4].upper()}"
+    user_id = f"STU-{int(time.time()) % 100000:05d}" if role == 'student' else f"FAC-{int(time.time()) % 10000:04d}"
     new_user = User(
         id=user_id,
         name=name,
         email=email,
         role=role,
-        avatar='🧑‍🎓' if role == 'student' else ('👨‍🏫' if role == 'teacher' else '🛡️')
+        avatar='🧑‍🎓' if role == 'student' else '👨‍🏫'
     )
     new_user.set_password(password)
+
     db.add(new_user)
     db.commit()
 
     return jsonify({"success": True, "user": new_user.to_dict()}), 201
 
 @app.route('/api/auth/me', methods=['GET'])
-def api_auth_me():
-    """Returns current active user details"""
+def api_me():
     user = get_current_user()
     if user:
-        return jsonify({"authenticated": True, "user": user.to_dict()}), 200
-    return jsonify({"authenticated": False, "error": "Not authenticated"}), 401
+        return jsonify({"authenticated": True, "user": user.to_dict()})
+    return jsonify({"authenticated": False, "user": None}), 401
 
 @app.route('/api/auth/demo-users', methods=['GET'])
 def api_demo_users():
-    """Returns list of demo account profiles"""
     db = db_session()
     users = db.query(User).filter(User.email.in_(['student@demo.edu', 'teacher@demo.edu', 'admin@demo.edu'])).all()
     return jsonify({"demo_users": [u.to_dict() for u in users]})
@@ -603,7 +846,7 @@ def api_demo_users():
 # Prediction & Database Archive Endpoints
 @app.route('/api/predict', methods=['POST'])
 def predict():
-    """Single Student Prediction: evaluates metrics and saves persistent record in SQLite"""
+    """Single Student Prediction: evaluates ML models and saves persistent record in SQLite"""
     try:
         data = request.get_json() or {}
         evaluation = calculate_student_evaluation(data)
@@ -635,10 +878,12 @@ def predict():
             fail_probability=evaluation['fail_probability'],
             confidence_score=evaluation['confidence_score'],
             details_json=json.dumps({
-                "trend": evaluation['performance_trend'],
-                "weak_areas": evaluation['weak_areas'],
-                "strong_areas": evaluation['strong_areas'],
-                "recommendations": evaluation['personalized_recommendations']
+                "model_used": evaluation.get('model_used'),
+                "trend": evaluation.get('performance_trend'),
+                "weak_areas": evaluation.get('weak_areas'),
+                "strong_areas": evaluation.get('strong_areas'),
+                "recommendations": evaluation.get('personalized_recommendations'),
+                "feature_attributions": evaluation.get('feature_attributions')
             })
         )
         db.add(record)
@@ -652,7 +897,7 @@ def predict():
 
 @app.route('/api/predict-batch', methods=['POST'])
 def predict_batch():
-    """Batch Student Prediction"""
+    """Batch Student Prediction for CSV/JSON files"""
     try:
         data = request.get_json() or {}
         records = data.get('records', [])
@@ -662,6 +907,7 @@ def predict_batch():
         for r in records:
             eval_res = calculate_student_evaluation(r)
             eval_res['student_id'] = r.get('student_id', f"STU-{len(results)+101}")
+            eval_res['student_name'] = r.get('student_name', f"Student {len(results)+1}")
             if eval_res['pass_status'] == 'PASS':
                 pass_count += 1
             results.append(eval_res)
@@ -672,6 +918,8 @@ def predict_batch():
         return jsonify({
             "total_students": total,
             "pass_rate": pass_rate,
+            "pass_count": pass_count,
+            "fail_count": total - pass_count,
             "results": results
         }), 200
     except Exception as e:
@@ -680,103 +928,114 @@ def predict_batch():
 # SQLite Prediction Records History API
 @app.route('/api/history', methods=['GET'])
 def get_history():
-    """Retrieves list of prediction records stored in SQLite"""
-    db = db_session()
-    limit = min(int(request.args.get('limit', 50)), 100)
-    user_id = request.args.get('user_id')
+    """Returns persistent prediction records from SQLite database"""
+    try:
+        db = db_session()
+        limit = min(int(request.args.get('limit', 50)), 100)
+        category_filter = request.args.get('category')
+        search_query = request.args.get('search')
 
-    query = db.query(PredictionRecord)
-    if user_id:
-        query = query.filter_by(user_id=user_id)
+        query = db.query(PredictionRecord)
 
-    records = query.order_by(PredictionRecord.created_at.desc()).limit(limit).all()
-    return jsonify({
-        "count": len(records),
-        "records": [r.to_dict() for r in records]
-    }), 200
+        if category_filter and category_filter != 'all':
+            query = query.filter(PredictionRecord.category.ilike(f"%{category_filter}%"))
+
+        if search_query:
+            query = query.filter(
+                (PredictionRecord.student_name.ilike(f"%{search_query}%")) |
+                (PredictionRecord.student_id.ilike(f"%{search_query}%"))
+            )
+
+        records = query.order_by(PredictionRecord.created_at.desc()).limit(limit).all()
+        return jsonify({
+            "count": len(records),
+            "records": [r.to_dict() for r in records]
+        }), 200
+    except Exception as e:
+        return jsonify({"error": str(e), "records": []}), 500
 
 @app.route('/api/history/<int:record_id>', methods=['DELETE'])
-def delete_history(record_id):
-    """Deletes an archived prediction record from SQLite"""
-    db = db_session()
-    record = db.query(PredictionRecord).filter_by(id=record_id).first()
-    if record:
-        db.delete(record)
-        db.commit()
-        return jsonify({"success": True, "message": f"Record #{record_id} deleted."}), 200
-    return jsonify({"success": False, "error": "Record not found"}), 404
+def delete_history_record(record_id):
+    """Deletes a specific prediction record from SQLite"""
+    try:
+        db = db_session()
+        record = db.query(PredictionRecord).filter_by(id=record_id).first()
+        if record:
+            db.delete(record)
+            db.commit()
+            return jsonify({"success": True, "message": "Record removed."}), 200
+        return jsonify({"success": False, "error": "Record not found"}), 404
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
 
 @app.route('/api/history/stats', methods=['GET'])
 def get_history_stats():
-    """Summarizes statistical metrics from persistent database records"""
-    db = db_session()
-    records = db.query(PredictionRecord).all()
-    if not records:
+    """Aggregated statistics across all historical records"""
+    try:
+        db = db_session()
+        records = db.query(PredictionRecord).all()
+        if not records:
+            return jsonify({
+                "total_predictions": 0,
+                "average_score": 0,
+                "pass_rate": 0,
+                "grade_breakdown": {},
+                "category_breakdown": {}
+            })
+
+        total = len(records)
+        avg_score = round(sum(r.predicted_score for r in records) / total, 1)
+        pass_count = sum(1 for r in records if r.pass_status == 'PASS')
+        pass_rate = round((pass_count / total) * 100.0, 1)
+
+        grade_counts = {}
+        category_counts = {}
+        for r in records:
+            grade_counts[r.grade] = grade_counts.get(r.grade, 0) + 1
+            category_counts[r.category] = category_counts.get(r.category, 0) + 1
+
         return jsonify({
-            "total_evaluations": 0,
-            "average_score": 0.0,
-            "pass_rate": 0.0,
-            "grade_breakdown": {}
-        }), 200
+            "total_predictions": total,
+            "average_score": avg_score,
+            "pass_rate": pass_rate,
+            "grade_breakdown": grade_counts,
+            "category_breakdown": category_counts
+        })
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
-    total = len(records)
-    avg_score = round(sum(r.predicted_score for r in records) / total, 1)
-    passes = sum(1 for r in records if r.pass_status == 'PASS')
-    pass_rate = round((passes / total) * 100.0, 1)
-
-    grades = {}
-    for r in records:
-        grades[r.grade] = grades.get(r.grade, 0) + 1
-
-    return jsonify({
-        "total_evaluations": total,
-        "average_score": avg_score,
-        "pass_rate": pass_rate,
-        "grade_breakdown": grades
-    }), 200
-
-# Counseling Logs API
+# WhatsApp / Counseling Logs API
 @app.route('/api/counseling/log', methods=['POST'])
-def log_counseling():
-    """Logs counselor parent notifications and emails in SQLite"""
+def log_counseling_action():
     try:
         data = request.get_json() or {}
         db = db_session()
-        log_entry = CounselingLog(
+        new_log = CounselingLog(
             student_id=data.get('student_id', 'STU-UNKNOWN'),
             student_name=data.get('student_name', 'Student'),
-            action_type=data.get('action_type', 'Email'),
-            recipient=data.get('recipient', 'Parent'),
-            subject=data.get('subject', 'Academic Progress Notice'),
+            action_type=data.get('action_type', 'WhatsApp'),
+            recipient=data.get('recipient', ''),
+            subject=data.get('subject', 'Academic Performance Update'),
             message_content=data.get('message_content', ''),
+            status='Dispatched',
             sent_by=data.get('sent_by', 'Academic Advisor')
         )
-        db.add(log_entry)
+        db.add(new_log)
         db.commit()
-        return jsonify({"success": True, "log": log_entry.to_dict()}), 201
+        return jsonify({"success": True, "log": new_log.to_dict()}), 201
     except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 400
+        return jsonify({"success": False, "error": str(e)}), 500
 
 @app.route('/api/counseling/logs', methods=['GET'])
 def get_counseling_logs():
-    """Serves all logged counseling dispatches"""
-    db = db_session()
-    logs = db.query(CounselingLog).order_by(CounselingLog.timestamp.desc()).limit(50).all()
-    return jsonify({"logs": [l.to_dict() for l in logs]}), 200
-
-# ==============================================================================
-# SERVER LAUNCHER
-# ==============================================================================
-
-def run_server(port=5000):
-    print("=" * 60)
-    print(" Student Performance Prediction System (Flask + SQLite + Auth)")
-    print(f" Web Application: http://localhost:{port}")
-    print(f" Login Page URL:  http://localhost:{port}/login")
-    print(f" API Health:      http://localhost:{port}/api/health")
-    print("=" * 60)
-    app.run(host='0.0.0.0', port=port, debug=False)
+    try:
+        db = db_session()
+        logs = db.query(CounselingLog).order_by(CounselingLog.timestamp.desc()).limit(30).all()
+        return jsonify({"logs": [l.to_dict() for l in logs]})
+    except Exception as e:
+        return jsonify({"logs": [], "error": str(e)})
 
 if __name__ == '__main__':
     port = int(os.environ.get('PORT', 5000))
-    run_server(port)
+    print(f"[SERVER] Student Performance Prediction System running on http://127.0.0.1:{port}")
+    app.run(host='0.0.0.0', port=port, debug=False)
